@@ -15,9 +15,11 @@ from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import cg
 
 
+
+
 ### import stl mesh, make our finite difference grid, and interpolate the stl onto said grid (makes things run faster)
 
-kili = mesh.Mesh.from_file('kiliMesh.stl') # this is the simplified mesh after running topMeshExtractor
+kili = mesh.Mesh.from_file('/home/miles/Mines/MATH550/project/kiliMesh.stl') # this is the simplified mesh after running topMeshExtractor
 faces = kili.vectors
 
 # we're solving our problem on -5000 < x, y < 5000 meters
@@ -27,7 +29,6 @@ N = 101
 dx = (b-a)/(N-1)
 xspan = np.linspace(a,b,N) # these two used for plotting later
 yspan = xspan.copy()
-
 
 # interpolate the stl onto our grid
 pts = faces.reshape(-1, 3)
@@ -64,7 +65,7 @@ beta = 1.6e11  # Pa s m^-1
 secondsPerYear = 365*24*60*60
 endTime = 25.0*secondsPerYear
 numFrames = 251
-frameTimes = np.linspace(0, endTime, numFrames)  # using adaptive time-stepping, we'll get as close as we can to this
+frameTimes = np.linspace(0, endTime, numFrames)  # take solution snapshots at these times for the animation
 
 # initial ice profile
 H0 = np.zeros((N, N), dtype=float)
@@ -107,7 +108,6 @@ cols = np.concatenate((ids.ravel(), q, p, s, r))
 
 def implicitStep(H, dt):
     Mx, My = M(H)
-    # kL, kR, kB, kT, bedL, bedR, bedB, bedT = boundaryOutflow(H)
 
     cx = dt * Mx / dx**2  # face conductances
     cy = dt * My / dx**2
@@ -135,55 +135,70 @@ def implicitStep(H, dt):
     preconditioner = diags(1.0 / diag.ravel())
     Hnew, info = cg(mat, rhs.ravel(), x0=H.ravel(), M=preconditioner, rtol=1e-8, atol=1e-10, maxiter=2000)
 
-    # if we fail to solve, return None to signal that we need smaller time step
+    # if we fail to solve, return an error as a sanity check
     if info != 0:
-        return None
+        raise RuntimeError("solver failed. fix your code bud")
+
     return Hnew.reshape(N, N)
 
+# we use multiple dts for the sake of convergence analysis
+# i found dt = 0.0125 to be close to the minimum for the solver to work
+dtList = np.array([0.0125, 0.00625, 0.003125, 0.0015625, 0.00078125]) * secondsPerYear
+runs = []
 
-# do the time stepping
-frames = np.zeros((numFrames, N, N))  # store our snapshots in here
-frames[0] = H0.copy()  # initial conditino
-t = 0.0  # or not. doesn't really matter as long as you change endTime accordingly
-dtNext = 0.02 * secondsPerYear
-dtMax = 0.25 * secondsPerYear
-H = H0
-for k in range(1, numFrames):  # we already have a t = 0 snapshot
-    snapshotTime = frameTimes[k]
-    while t < snapshotTime - 1e-8:  # little bit of tolerance in case we happen to get riiight up next to it
-        dtStep = min(dtNext, dtMax, snapshotTime - t)
-        while True:
-            Hnew = implicitStep(H, dtStep)
-            if Hnew is not None:
-                change = np.max(abs(Hnew - H))
-                negFrac = max(0, -Hnew.min()) / max(1, H.max())
-            else:
-                change = np.inf
-                negFrac = np.inf
-            allowed = 0.05*max(1, H.max())
-            if Hnew is not None and np.isfinite(Hnew).all() and negFrac <= 1e-3 and change <= allowed:
-                break
-            # otherwise we have weird stuff and we probably want smaller dt
-            dtStep *= 0.5
-            if dtStep < 1e-8 * secondsPerYear:
-                raise RuntimeError("t got too small. check spatial scaling")
-        H = np.maximum(Hnew, 0.0)
-        t += dtStep
-        # make dt bigger if we can
-        if change < 0.5 * allowed:
-            dtNext = min(1.5*dtStep, dtMax)
-        else:
-            dtNext = dtStep
-    frames[k] = H.copy()
-    # testing print, can remove later
-    # print(f'Frame {k+1}/{numFrames}: t = {t / secondsPerYear:.2f} yr, max H = {H.max():.2f} m')
+for dt in dtList:
+    H = H0.copy()
+    framesThisRun = np.zeros((numFrames, N, N))
+    framesThisRun[0] = H.copy()
+    nSteps = int(round((frameTimes[1] - frameTimes[0]) / dt))  # how many steps we need per snapshot given this dt
+    for k in range(1, numFrames):  # runs once per frame to save one snapshot
+        for m in range(nSteps):
+            Hnew = implicitStep(H, dt)
+            # numerical error sometimes gives us very small negative height. Remove it so it doesn't cause later problems.
+            H = np.maximum(Hnew, 0.0)
+        framesThisRun[k] = H.copy()
 
-print("solver done. beginning plotting")
+    print(f'finished iteration for dt = {dt / secondsPerYear} years')
+    runs.append(framesThisRun)
+
+# use smallest dt for animation below.
+frames = runs[-1]
+print("\nSolver done. Beginning plotting.")
 
 
 
 
-### actual plotting
+### make convergence plot
+
+# use smallest dt as 'reference solution'
+referenceSol = runs[-1][-1]
+errors = np.array([np.linalg.norm(referenceSol - run[-1])/np.linalg.norm(referenceSol) for run in runs[:-1]])
+dtList = dtList[:-1] / secondsPerYear  # convert to years and avoid last time to avoid weirdness
+
+# plot errors and a first order reference curve on loglog
+firstOrderGuide = errors[0] * (dtList / dtList[0])
+figConv, axConv = plt.subplots(figsize=(7, 5))
+axConv.loglog(
+    dtList, errors, "o-",
+    label="Error w.r.t. finest $dt$"
+)
+axConv.loglog(
+    dtList, firstOrderGuide, ":",
+    label="First-order reference (slope = 1)"
+)
+axConv.set_xlabel(r"Timestep, $\Delta t$ (years)")
+axConv.set_ylabel(r"$L^2$ error")
+axConv.set_title("Temporal convergence of numerical glacier flow solution")
+axConv.grid(True)
+axConv.legend()
+figConv.tight_layout()
+figConv.savefig("convergencePlot.png")
+print("saved convergence plot")
+
+
+
+
+### make solution animation
 
 heightScale = 1  # determines how tall u looks relative to topography
 plottingCutoff = 1.0  # only plots u when it's above this value
@@ -195,12 +210,9 @@ ax = fig.add_subplot(111, projection="3d")
 # plot underlying topography
 ax.plot_surface(
     X, Y, bedPlot,
-    # color="#5c6773",
     linewidth = 0,
-    # antialiased=False  # what does this do
     alpha = 0.65,
     cmap = 'terrain'
-    # zorder = 1  # what does this do
 )
 
 # set plotting region and axis labels
@@ -213,7 +225,7 @@ ax.set_box_aspect([b - a, b - a, maxZ])
 ax.set_xlabel("x (m)")
 ax.set_ylabel("y (m)")
 ax.set_zlabel("z (m)")
-ax.invert_xaxis()  # put the most interesting stuff in front
+ax.invert_xaxis()  # put the most interesting behavior in front
 
 surface = [None]  # this will hold the u-overlay. it's a list so the update function can change it
 def update(i):
@@ -226,9 +238,7 @@ def update(i):
         X, Y, uPlot,
         color="#ff6b00",
         linewidth=0,
-        shade=False,
         alpha=1.0
-        # zorder=2 # keep this on top of terrain where it's thin close to
     )
     ax.set_title(f't = {frameTimes[i] / secondsPerYear:.1f} years')
     return surface[0]
@@ -247,5 +257,5 @@ plt.tight_layout()
 
 plt.subplots_adjust(top=0.9)
 plt.show()
-anim.save("glacierSolution.gif", writer="pillow", fps=10)  # swap to writer="ffmpeg" + "heat_3d.mp4" if installed
+anim.save("glacierSolution.gif", fps=10)
 print("animation saved.")
